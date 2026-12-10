@@ -57,6 +57,8 @@ class PRTSocket:
         self.timeout = 2.0 #retransmission timeout
         
         #threading
+        self.fin_ack = threading.Event()
+        self.syn_ack = None
         self.running = False
         self.recv_thread = None
         self.timer_thread = None
@@ -92,14 +94,15 @@ class PRTSocket:
 
         print("Waiting for connection...")
         #wait for connection to be established
-        while self.state != STATE_ESTABLISHED:
+        while self.state not in (STATE_ESTABLISHED, STATE_CLOSE_WAIT):
             time.sleep(0.1)
         print(f"New connection from {self.remote_addr}")
         return self
     
     def connect(self, address): #connect to remote address
 
-        self.remote_addr = address
+        self.remote_addr = (socket.gethostbyname(address[0]), address[1])
+        self.udp_socket.bind(('', 0))
         self.state = STATE_SYN_SENT
         self.running = True
         self._start_threads()
@@ -117,10 +120,14 @@ class PRTSocket:
         print(f"Sent SYN to {address}, waiting for SYN-ACK...")
         
         #wait for SYN-ACK, with timeout
-        start_time = time.time()
+        start_time = time.monotonic()
+        last_syn = start_time
         while self.state != STATE_ESTABLISHED:
-            if time.time() - start_time > 10:
+            if time.monotonic() - start_time > 10:
                 raise TimeoutError("Connection timeout")
+            if time.monotonic() - last_syn >= 0.25:
+                self._send_packet(syn_packet)
+                last_syn = time.monotonic()
             time.sleep(0.1)
         
         print(f"Connection established with {address}")
@@ -130,12 +137,18 @@ class PRTSocket:
             raise ConnectionError("Not connected")
         
         #split data into chunks
+        packets_needed = (len(data) + MAX_PAYLOAD_SIZE - 1) // MAX_PAYLOAD_SIZE
+        if self.next_seq_num + packets_needed + 1 > 65535:
+            raise ValueError('Transfer exceeds the 16-bit sequence space')
         offset = 0
         while offset < len(data):
             chunk = data[offset:offset + MAX_PAYLOAD_SIZE]
             
             #wait if send window is full
+            deadline = time.monotonic() + 30
             while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Send window stalled')
                 with self.lock:
                     effective_window = min(self.cwnd, self.peer_rwnd)
                     in_flight = self.next_seq_num - self.send_base
@@ -162,6 +175,16 @@ class PRTSocket:
                 self.next_seq_num += 1
             
             offset += len(chunk)
+
+        last_base = self.send_base
+        deadline = time.monotonic() + 30
+        while self.send_buffer:
+            if self.send_base != last_base:
+                last_base = self.send_base
+                deadline = time.monotonic() + 30
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Timed out waiting for delivery')
+            time.sleep(0.01)
     
     def recv(self, max_bytes=4096): #receive data
         while True:
@@ -179,7 +202,11 @@ class PRTSocket:
                 if len(self.recv_buffer) > 0:
                     data = b''
                     while len(data) < max_bytes and len(self.recv_buffer) > 0:
-                        data += self.recv_buffer.popleft()
+                        chunk = self.recv_buffer.popleft()
+                        available = max_bytes - len(data)
+                        data += chunk[:available]
+                        if len(chunk) > available:
+                            self.recv_buffer.appendleft(chunk[available:])
                     return data
 
             #no data yet, if socket is no longer running, treat as EOF
@@ -202,8 +229,11 @@ class PRTSocket:
                 flags=FLAG_FIN | FLAG_ACK,
                 rwnd=self.rwnd
             )
-            self._send_packet(fin_packet)
             self.state = STATE_FIN_WAIT
+            for attempt in range(12):
+                self._send_packet(fin_packet)
+                if self.fin_ack.wait(0.25):
+                    break
         
         #wait a bit for final packets
         time.sleep(0.5)
@@ -214,9 +244,12 @@ class PRTSocket:
         if self.timer_thread:
             self.timer_thread.join(timeout=1)
         
+        teardown_failed = self.state == STATE_FIN_WAIT and not self.fin_ack.is_set()
         self.udp_socket.close()
         self.state = STATE_CLOSED
         print("Connection closed")
+        if teardown_failed:
+            raise TimeoutError("Close acknowledgment timed out")
     
     def _send_packet(self, packet): #send packet through unreliable channel
 
@@ -270,6 +303,8 @@ class PRTSocket:
 
         with self.lock:
 
+            if self.state != STATE_LISTEN and (addr != self.remote_addr or packet.conn_id != self.conn_id):
+                return
             #update peer window
             self.peer_rwnd = packet.rwnd
             
@@ -277,16 +312,18 @@ class PRTSocket:
                 #received SYN, send SYN-ACK
                 self._handle_syn(packet, addr)
             
-            elif self.state == STATE_SYN_RECEIVED and packet.has_flag(FLAG_ACK):
+            elif self.state == STATE_SYN_RECEIVED and packet.flags == FLAG_SYN:
+                self._send_packet(self.syn_ack)
+            elif self.state == STATE_SYN_RECEIVED and packet.has_flag(FLAG_ACK) and packet.ack_num == self.seq_num:
                 #received ACK, complete handshake
                 print("Received ACK, connection established")
                 self.state = STATE_ESTABLISHED
             
-            elif self.state == STATE_SYN_SENT and packet.has_flag(FLAG_SYN | FLAG_ACK):
+            elif self.state == STATE_SYN_SENT and packet.flags == (FLAG_SYN | FLAG_ACK):
                 #received SYN-ACK, send ACK
                 self._handle_syn_ack(packet)
             
-            elif self.state == STATE_ESTABLISHED:
+            if self.state == STATE_ESTABLISHED and not packet.has_flag(FLAG_SYN):
                 #this includes both pure ACK packets AND DATA+ACK packets
                 if packet.has_flag(FLAG_ACK):
                     self._handle_ack(packet)
@@ -301,11 +338,15 @@ class PRTSocket:
             
             elif self.state == STATE_FIN_WAIT:
                 #handle packets during connection teardown
-                if packet.has_flag(FLAG_ACK):
+                if packet.flags == FLAG_ACK and packet.ack_num == self.next_seq_num + 1:
+                    self.fin_ack.set()
                     print("Received FIN-ACK")
                 if packet.has_flag(FLAG_FIN):
                     self._handle_fin(packet)
     
+            elif self.state == STATE_CLOSE_WAIT and packet.has_flag(FLAG_FIN):
+                self._handle_fin(packet)
+
     def _handle_syn(self, packet, addr): #handle incoming SYN on server side
         print(f"Received SYN from {addr}")
         
@@ -324,6 +365,7 @@ class PRTSocket:
             rwnd=self.rwnd
         )
 
+        self.syn_ack = syn_ack
         self._send_packet(syn_ack)
         self.seq_num += 1
         self.send_base = self.seq_num
@@ -358,7 +400,7 @@ class PRTSocket:
 
         ack_num = packet.ack_num
         
-        if ack_num > self.send_base:
+        if self.send_base < ack_num <= self.next_seq_num:
             #new ACK, then update window
             num_acked = ack_num - self.send_base
             
@@ -430,6 +472,8 @@ class PRTSocket:
     
     def _handle_fin(self, packet):
  
+        if packet.seq_num != self.ack_num:
+            return
         print("Received FIN")
         self.state = STATE_CLOSE_WAIT
         

@@ -1,0 +1,4 @@
+__pycache__/
+test_file_*.dat
+received_file_*.dat
+/test_file_*_stats.txt

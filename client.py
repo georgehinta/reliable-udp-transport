@@ -97,7 +97,9 @@ def main():
     
     except Exception as e:
         print(f"\nError: {e}")
-        client.close()
+        if client.running:
+            client.close()
+        sys.exit(1)
 
 #save statistics to file for later analysis
 def save_stats(client, filename, duration, throughput):

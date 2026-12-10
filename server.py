@@ -68,6 +68,9 @@ def main():
             print(f"  Timeouts: {conn.stats['timeouts']}")
             
             conn.close()
+            server = PRTSocket(loss_rate=loss_rate)
+            server.bind(('', port))
+            server.listen()
             print("Connection closed, waiting for next client...")
     
     except KeyboardInterrupt:
